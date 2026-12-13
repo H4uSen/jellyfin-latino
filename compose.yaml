@@ -1,0 +1,205 @@
+# Jellyfin automation stack. See README.md for first-run steps.
+# Every media container sees the same ./data tree at /data, so imports are hardlinks, not copies.
+
+x-lsio-env: &lsio-env
+  PUID: ${PUID}
+  PGID: ${PGID}
+  TZ: ${TZ}
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    user: ${PUID}:${PGID}
+    group_add:
+      - "${RENDER_GID:-987}" # host "render" group, for Intel Quick Sync
+    environment:
+      TZ: ${TZ}
+    volumes:
+      - ./config/jellyfin:/config
+      - ./config/jellyfin/cache:/cache
+      - ./data/media:/data/media:ro
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128 # Intel GPU; remove this and group_add if you have none
+    ports:
+      - 8096:8096
+    restart: unless-stopped
+
+  seerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: seerr
+    init: true
+    user: ${PUID}:${PGID}
+    environment:
+      TZ: ${TZ}
+      LOG_LEVEL: info
+    volumes:
+      - ./config/seerr:/app/config
+    ports:
+      - 5055:5055
+    restart: unless-stopped
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      <<: *lsio-env
+      RADARR__AUTH__APIKEY: ${RADARR_API_KEY}
+    volumes:
+      - ./config/radarr:/config
+      - ./data:/data
+    ports:
+      - 7878:7878
+    restart: unless-stopped
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      <<: *lsio-env
+      SONARR__AUTH__APIKEY: ${SONARR_API_KEY}
+    volumes:
+      - ./config/sonarr:/config
+      - ./data:/data
+    ports:
+      - 8989:8989
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      <<: *lsio-env
+      PROWLARR__AUTH__APIKEY: ${PROWLARR_API_KEY}
+    volumes:
+      - ./config/prowlarr:/config
+    ports:
+      - 9696:9696
+    restart: unless-stopped
+
+  # VPN tunnel for qBittorrent (Cloudflare WARP via WireGuard; scripts/setup-vpn.sh writes the config).
+  # gluetun's firewall is the kill switch: if the tunnel drops, qBittorrent has no internet at all.
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TZ: ${TZ}
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: wireguard
+      WIREGUARD_MTU: 1280 # WARP's MTU; larger values stall big transfers
+    volumes:
+      - ./config/gluetun:/gluetun
+    ports:
+      - 8080:8080 # qBittorrent Web UI (it shares this container's network)
+    networks:
+      default:
+        # Radarr/Sonarr keep reaching qBittorrent as http://qbittorrent:8080.
+        aliases: [qbittorrent]
+    restart: unless-stopped
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true # reattach to the new network namespace when gluetun restarts
+    environment:
+      <<: *lsio-env
+      WEBUI_PORT: 8080
+      TORRENTING_PORT: 6881
+    volumes:
+      - ./config/qbittorrent:/config
+      - ./data/torrents:/data/torrents
+    # If gluetun restarts outside compose (crash, "docker restart"), qBittorrent is left in the old,
+    # empty network namespace: no leak, but no downloads either. autoheal restarts it to reattach.
+    healthcheck:
+      test: ["CMD", "test", "-e", "/sys/class/net/tun0"]
+      interval: 30s
+      retries: 2
+    labels:
+      autoheal: "true"
+    restart: unless-stopped
+
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: autoheal
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: autoheal # only touches containers labelled autoheal=true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: bazarr
+    environment:
+      <<: *lsio-env
+    volumes:
+      - ./config/bazarr:/config
+      - ./data/media:/data/media
+    ports:
+      - 6767:6767
+    restart: unless-stopped
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      TZ: ${TZ}
+      LOG_LEVEL: info
+    # Internal only: Prowlarr reaches it as http://flaresolverr:8191 for Cloudflare-protected indexers.
+    restart: unless-stopped
+
+  # Spanish public trackers that only exist as Jackett C# indexers (DonTorrent, MejorTorrent, DivxTotal).
+  # wire-up.sh adds each one to Prowlarr as a Torznab feed, so they sync to Radarr/Sonarr like the rest.
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    container_name: jackett
+    environment:
+      <<: *lsio-env
+      AUTO_UPDATE: "false" # updates come from "docker compose pull"
+    volumes:
+      - ./config/jackett:/config
+    ports:
+      - 9117:9117
+    restart: unless-stopped
+
+  # Replaces imports whose release name claimed Spanish but whose file has no Spanish audio track,
+  # and stops upgrading files that already carry a Latino track. See scripts/audio-check.py.
+  audio-check:
+    build:
+      context: scripts
+      dockerfile: audio-check.Dockerfile
+    image: local/audio-check
+    container_name: audio-check
+    user: ${PUID}:${PGID}
+    command: ["python", "-u", "/audio-check.py"]
+    environment:
+      TZ: ${TZ}
+      RADARR_API_KEY: ${RADARR_API_KEY}
+      SONARR_API_KEY: ${SONARR_API_KEY}
+      AUDIO_CHECK_FIX: ${AUDIO_CHECK_FIX:-true}
+      AUDIO_CHECK_INTERVAL: ${AUDIO_CHECK_INTERVAL:-1800}
+    volumes:
+      - ./scripts/audio-check.py:/audio-check.py:ro
+      - ./data/media:/data/media:ro # same paths Radarr/Sonarr report, for ffprobe
+    restart: unless-stopped
+
+  # Opt-in tool, never started by "docker compose up". See recyclarr/recyclarr.yml.
+  recyclarr:
+    image: ghcr.io/recyclarr/recyclarr:8 # no :latest tag is published
+    container_name: recyclarr
+    profiles: [tools]
+    user: ${PUID}:${PGID}
+    environment:
+      TZ: ${TZ}
+      RADARR_API_KEY: ${RADARR_API_KEY}
+      SONARR_API_KEY: ${SONARR_API_KEY}
+    volumes:
+      - ./recyclarr:/config

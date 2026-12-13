@@ -1,0 +1,13 @@
+# Optional: syncs TRaSH Guides file-size limits per quality into Radarr/Sonarr.
+# Run on demand: docker compose run --rm recyclarr sync
+# It deliberately does NOT manage quality profiles or custom formats, so the
+# "Español" profile and Spanish custom formats from scripts/wire-up.sh stay intact.
+# Radarr is intentionally absent: scripts/wire-up.sh leaves 1080p movies with no maximum
+# size, and TRaSH's movie sizes would add one back.
+
+sonarr:
+  series:
+    base_url: http://sonarr:8989
+    api_key: !env_var SONARR_API_KEY
+    quality_definition:
+      type: series
